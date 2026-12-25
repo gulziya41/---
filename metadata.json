@@ -1,0 +1,6 @@
+{
+  "name": "Дем — Медитация мейкиндиги",
+  "description": "Дем алуу көнүгүүлөрү, табият үндөрү, медитация таймери жана жеке тынчтык күндөлүгү.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
