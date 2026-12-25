@@ -10,6 +10,7 @@ import { ActivePracticeModal } from './components/ActivePracticeModal';
 import { AuthModal } from './components/AuthModal';
 import { LanguageModal } from './components/LanguageModal';
 import { JournalSection } from './components/JournalSection';
+import { InstallApp, installLabel, isInstalledApp, shouldOfferInstall } from './components/InstallApp';
 import { DailyCheckInSection } from './components/DailyCheckInSection';
 import { GratitudeSection } from './components/GratitudeSection';
 import { GoodNewsSection } from './components/GoodNewsSection';
@@ -135,10 +136,14 @@ export default function App() {
   } | null>(null);
   const [quickStartSignal] = useState(0);
   const countryWeather = useCountryWeather(language);
+  const [installOpen, setInstallOpen] = useState(shouldOfferInstall);
 
   // Sync dark class
   useEffect(() => {
     const root = document.documentElement;
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute('content', isDark ? '#0B1310' : '#F1F5F0');
     if (isDark) {
       root.classList.add('dark');
       localStorage.setItem(STORAGE_THEME_KEY, 'dark');
@@ -820,9 +825,20 @@ export default function App() {
             <a href="#journal" className="hover:text-[#122019] dark:hover:text-[#ECF2EC] transition-colors">
               {copy.nav.journal}
             </a>
+            {!isInstalledApp() && (
+              <button
+                type="button"
+                onClick={() => setInstallOpen(true)}
+                className="font-medium text-[#19543E] dark:text-[#6DB894] hover:underline underline-offset-4 cursor-pointer"
+              >
+                {installLabel(language)}
+              </button>
+            )}
           </div>
         </div>
       </footer>
+
+      {installOpen && <InstallApp language={language} onClose={() => setInstallOpen(false)} />}
 
       <ActivePracticeModal
         practice={activePractice}

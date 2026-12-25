@@ -1,0 +1,38 @@
+{
+  "id": "/",
+  "name": "Дем — Медитация мейкиндиги",
+  "short_name": "Дем",
+  "description": "Дем алуу көнүгүүлөрү, табият үндөрү, медитация таймери жана жеке тынчтык күндөлүгү.",
+  "lang": "ky",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F1F5F0",
+  "theme_color": "#F1F5F0",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
