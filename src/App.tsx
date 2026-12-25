@@ -13,7 +13,8 @@ import { JournalSection } from './components/JournalSection';
 import { DailyCheckInSection } from './components/DailyCheckInSection';
 import { GratitudeSection } from './components/GratitudeSection';
 import { GoodNewsSection } from './components/GoodNewsSection';
-import { WeatherMapSection } from './components/WeatherMapSection';
+import { WeatherSection } from './components/WeatherSection';
+import { WeatherTicker } from './components/WeatherTicker';
 import { ItelgiAvatar } from './components/ItelgiAvatar';
 import { AUDIO_TRACKS, DAILY_TASKS } from './data/meditationData';
 import {
@@ -32,6 +33,7 @@ import {
 } from './types/meditation';
 import { soundEngine } from './audio/soundEngine';
 import { getCopy, isBuiltInLanguage } from './utils/i18n';
+import { useCountryWeather } from './utils/weather';
 
 const STORAGE_ENTRIES_KEY = 'dem_meditation_entries_v1';
 const STORAGE_TASKS_KEY = 'dem_meditation_tasks_v1';
@@ -141,13 +143,7 @@ export default function App() {
     practiceTitle: string;
   } | null>(null);
   const [quickStartSignal] = useState(0);
-  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
-
-  useEffect(() => {
-    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
-  }, []);
+  const countryWeather = useCountryWeather(language);
 
   // Sync dark class
   useEffect(() => {
@@ -656,22 +652,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F1F5F0] text-[#122019] dark:bg-[#0B1310] dark:text-[#ECF2EC] transition-colors">
-      {gmpQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
       <Header
         language={language}
         customPacks={customPacks}
@@ -680,7 +660,9 @@ export default function App() {
           setPendingPlanAfterAuth(null);
           setAuthModalOpen(true);
         }}
-      />
+      >
+        <WeatherTicker language={language} data={countryWeather} />
+      </Header>
 
       <main>
         <BreathingStudio
@@ -723,9 +705,10 @@ export default function App() {
           customPacks={customPacks}
         />
 
-        <WeatherMapSection
+        <WeatherSection
           language={language}
           customPacks={customPacks}
+          countryWeather={countryWeather}
         />
 
         <AudioPlayerSection

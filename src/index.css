@@ -23,7 +23,28 @@
   }
 }
 
+/* Weather ticker: two identical halves, shifted by exactly one half */
+@keyframes weather-ticker {
+  to { transform: translateX(-50%); }
+}
+
+.weather-ticker-track {
+  display: flex;
+  width: max-content;
+  min-width: 200%;
+  animation: weather-ticker var(--ticker-duration, 60s) linear infinite;
+}
+
+.weather-ticker:hover .weather-ticker-track,
+.weather-ticker:focus-within .weather-ticker-track {
+  animation-play-state: paused;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .weather-ticker { overflow-x: auto; }
+  .weather-ticker-track { animation: none !important; min-width: 100%; }
+  .weather-ticker-copy { display: none !important; }
+
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;

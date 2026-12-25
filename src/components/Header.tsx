@@ -8,6 +8,7 @@ interface HeaderProps {
   customPacks: CustomLanguagePack[];
   user: UserProfile | null;
   onOpenAuth: () => void;
+  children?: React.ReactNode;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -15,6 +16,7 @@ export const Header: React.FC<HeaderProps> = ({
   customPacks,
   user,
   onOpenAuth,
+  children,
 }) => {
   const copy = getCopy(language, customPacks);
   const ctaLabel = user ? user.name.split(' ')[0] : copy.headerCtaGuest;
@@ -89,6 +91,7 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
         </div>
       </div>
+      {children}
     </header>
   );
 };

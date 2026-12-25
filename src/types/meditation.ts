@@ -282,10 +282,6 @@ export interface UICopyShape {
   weatherRefresh: string;
   weatherLoading: string;
   weatherError: string;
-  weatherMapTitle: string;
-  weatherMapRoadmap: string;
-  weatherMapSatellite: string;
-  weatherMapMissingKey: string;
   weatherFooterLink: string;
   footerNote: string;
 }
@@ -318,6 +314,7 @@ export interface DailyGratitudeRecord {
 }
 
 export interface GoodNewsItem {
+  url?: string;
   title: string;
   summary: string;
   category: string;
@@ -337,44 +334,40 @@ export interface GoodNewsDigest {
 }
 
 export interface WeatherForecastDay {
-  displayDate?: { year?: number; month?: number; day?: number };
-  daytimeForecast?: {
-    weatherCondition?: {
-      iconBaseUri?: string;
-      description?: { text?: string };
-      type?: string;
-    };
-    precipitation?: {
-      probability?: { percent?: number };
-    };
-  };
-  maxTemperature?: { degrees?: number };
-  minTemperature?: { degrees?: number };
+  date: string;
+  code: number;
+  max: number;
+  min: number;
+  rainChance: number | null;
 }
 
 export interface WeatherApiResponse {
+  fetchedAt: string;
+  current: {
+    code: number;
+    isDay: boolean;
+    temperature: number;
+    feelsLike: number;
+    humidity: number;
+    windSpeed: number;
+  };
+  days: WeatherForecastDay[];
+}
+
+export interface CityWeather {
+  id: number;
+  name: string;
   lat: number;
   lng: number;
-  fetchedAt: string;
-  quotaExceeded?: boolean;
-  current?: {
-    isDaytime?: boolean;
-    weatherCondition?: {
-      iconBaseUri?: string;
-      description?: { text?: string };
-      type?: string;
-    };
-    temperature?: { degrees?: number };
-    feelsLikeTemperature?: { degrees?: number };
-    relativeHumidity?: number;
-    precipitation?: { probability?: { percent?: number } };
-    wind?: { speed?: { value?: number } };
-    currentConditionsHistory?: {
-      maxTemperature?: { degrees?: number };
-      minTemperature?: { degrees?: number };
-    };
-  };
-  forecastDays?: WeatherForecastDay[];
+  temperature: number;
+  code: number;
+  isDay: boolean;
+}
+
+export interface CountryWeather {
+  country: string;
+  countryName: string;
+  cities: CityWeather[];
 }
 
 export interface CustomLanguagePack {

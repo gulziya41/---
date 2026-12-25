@@ -60,6 +60,7 @@ interface StoredGratitudeEntry {
 }
 
 interface StoredGoodNewsItem {
+  url?: string;
   title: string;
   summary: string;
   category: string;
@@ -610,13 +611,45 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Daily 08:00 Positive World News via Gemini Interactions API + Google Search grounding
-  const GOOD_NEWS_LANG_NAMES: Record<string, string> = {
-    ky: 'Kyrgyz (Кыргызча)',
-    ru: 'Russian (Русский)',
-    en: 'English',
-    zh: 'Simplified Chinese (简体中文)',
-  };
+  // Daily 08:00 positive world news: Good News Network RSS + MyMemory translation (no API keys)
+  const GOOD_NEWS_FEED_URL = 'https://www.goodnewsnetwork.org/feed/';
+  const GOOD_NEWS_COUNT = 6;
+  const FEED_TTL_MS = 30 * 60 * 1000;
+  const TRANSLATION_COOLDOWN_MS = 60 * 60 * 1000;
+  // Recurring columns that are not news stories
+  const NOT_NEWS = /good news in history|horoscope|quote of the day/i;
+  const TRANSLATION_CODES: Record<string, string> = { ky: 'ky', ru: 'ru', zh: 'zh-CN' };
+
+  const NEWS_CATEGORIES: { match: RegExp; label: Record<string, string> }[] = [
+    {
+      match: /animal|wildlife|dogs|cats|birds/i,
+      label: { ky: 'Жаныбарлар', ru: 'Животные', en: 'Animals', zh: '动物' },
+    },
+    {
+      match: /environment|nature|earth|conservation|rivers|parks|power|electricity|waste/i,
+      label: { ky: 'Жаратылыш', ru: 'Природа', en: 'Nature', zh: '自然' },
+    },
+    {
+      match: /health|cancer|medic/i,
+      label: { ky: 'Ден соолук', ru: 'Здоровье', en: 'Health', zh: '健康' },
+    },
+    {
+      match: /science|space|archeology|breakthrough|tech/i,
+      label: { ky: 'Илим', ru: 'Наука', en: 'Science', zh: '科学' },
+    },
+    {
+      match: /hero|rescue|kindness|charity|donation|inspiring|compassion/i,
+      label: { ky: 'Боорукердик', ru: 'Доброта', en: 'Kindness', zh: '善意' },
+    },
+  ];
+  const DEFAULT_CATEGORY: Record<string, string> = { ky: 'Дүйнө', ru: 'Мир', en: 'World', zh: '世界' };
+
+  interface FeedStory {
+    url: string;
+    title: string;
+    summary: string;
+    tags: string[];
+  }
 
   function safeHttpUrl(url: string): boolean {
     try {
@@ -624,6 +657,91 @@ async function startServer(): Promise<void> {
       return parsed.protocol === 'https:' || parsed.protocol === 'http:';
     } catch {
       return false;
+    }
+  }
+
+  function decodeEntities(text: string): string {
+    const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+    return text.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (whole, dec, hex, name) => {
+      if (name) return named[String(name).toLowerCase()] ?? whole;
+      const code = dec ? parseInt(dec, 10) : parseInt(hex, 16);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    });
+  }
+
+  function feedText(xml: string, tag: string): string {
+    const raw = xml.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`))?.[1] ?? '';
+    return raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+  }
+
+  function toSummary(html: string): string {
+    const firstParagraph = html.match(/<p>([\s\S]*?)<\/p>/)?.[1] ?? html;
+    const text = decodeEntities(firstParagraph.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+    const truncated = /\[\s*(…|\.\.\.)\s*\]$/.test(text);
+    const body = text.replace(/\s*\[\s*(…|\.\.\.)\s*\]$/, '');
+    if (!truncated && body.length <= 260) return body;
+    // Prefer ending on a whole sentence over the feed's mid-sentence cut
+    const sentences = body.slice(0, 260).match(/^[\s\S]*[.!?](?=\s|$)/)?.[0];
+    if (sentences && sentences.length >= 60) return sentences.trim();
+    return `${body.slice(0, 240).replace(/\s+\S*$/, '')}…`;
+  }
+
+  let feedCache: { fetchedAtMs: number; stories: FeedStory[] } | null = null;
+
+  async function loadFeedStories(forceRefresh: boolean): Promise<FeedStory[]> {
+    if (!forceRefresh && feedCache && Date.now() - feedCache.fetchedAtMs < FEED_TTL_MS) {
+      return feedCache.stories;
+    }
+    const response = await fetch(GOOD_NEWS_FEED_URL, { signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) {
+      throw new Error(`Жаңылык булагы ката кайтарды (${response.status}).`);
+    }
+    const xml = await response.text();
+    const stories = (xml.match(/<item>[\s\S]*?<\/item>/g) ?? [])
+      .map((item) => ({
+        url: decodeEntities(feedText(item, 'link')).trim(),
+        title: decodeEntities(feedText(item, 'title')).trim().slice(0, 180),
+        summary: toSummary(feedText(item, 'description')),
+        tags: [...item.matchAll(/<category>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?<\/category>/g)].map((m) => m[1]),
+      }))
+      .filter((s) => s.title && s.summary && safeHttpUrl(s.url) && !NOT_NEWS.test(s.title))
+      .slice(0, GOOD_NEWS_COUNT);
+    feedCache = { fetchedAtMs: Date.now(), stories };
+    return stories;
+  }
+
+  const translationCache = new Map<string, string>();
+  let translationPausedUntil = 0;
+
+  // Returns null when no translation is available; callers fall back to the English original.
+  async function translateFromEnglish(text: string, langCode: string): Promise<string | null> {
+    const target = TRANSLATION_CODES[langCode];
+    if (!target) return null;
+    const cacheKey = `${target}|${text}`;
+    const cached = translationCache.get(cacheKey);
+    if (cached) return cached;
+    if (Date.now() < translationPausedUntil) return null;
+    try {
+      const url = new URL('https://api.mymemory.translated.net/get');
+      url.searchParams.set('q', text);
+      url.searchParams.set('langpair', `en|${target}`);
+      const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+      const data = (await response.json()) as {
+        responseStatus?: number | string;
+        quotaFinished?: boolean;
+        responseData?: { translatedText?: string };
+      };
+      if (response.status === 429 || Number(data.responseStatus) === 429 || data.quotaFinished) {
+        translationPausedUntil = Date.now() + TRANSLATION_COOLDOWN_MS;
+        return null;
+      }
+      const translated = decodeEntities(data.responseData?.translatedText ?? '').trim();
+      if (!response.ok || Number(data.responseStatus) !== 200 || !translated) return null;
+      if (translationCache.size > 500) translationCache.clear();
+      translationCache.set(cacheKey, translated);
+      return translated;
+    } catch {
+      return null;
     }
   }
 
@@ -641,121 +759,42 @@ async function startServer(): Promise<void> {
   async function fetchGoodNewsDigest(
     dateKey: string,
     langCode: string,
-    langNameHint?: string
+    forceRefresh = false
   ): Promise<StoredGoodNewsDigest> {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      throw Object.assign(
-        new Error('GEMINI_API_KEY туураланган эмес. Settings > Secrets бөлүмүнөн текшериңиз.'),
-        { statusCode: 503 }
-      );
-    }
-
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
-
-    const targetLanguageLabel =
-      GOOD_NEWS_LANG_NAMES[langCode] ||
-      (langNameHint && langNameHint.trim().length >= 2 ? langNameHint.trim().slice(0, 60) : 'Kyrgyz (Кыргызча)');
-
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: `Find 5 real, uplifting, positive news stories from around the world (science, environment, health, kindness, community, culture) from around ${dateKey} or the most recent few days. Write every title, summary, and category clearly and warmly in ${targetLanguageLabel}. Keep summaries concise (1-2 calm sentences each). Return ONLY a JSON array matching the requested schema.`,
-      system_instruction:
-        'You are a thoughtful morning editor for a calm mindfulness application. Curate verified, uplifting positive global news grounded strictly in search results. Do not invent stories or URLs.',
-      tools: [{ type: 'google_search' }],
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              title: { type: 'string', description: 'Short uplifting headline in the target language.' },
-              summary: { type: 'string', description: '1-2 calm sentences explaining the positive news.' },
-              category: { type: 'string', description: 'One or two word category label (e.g., Science, Nature, Health, Kindness).' },
-            },
-            required: ['title', 'summary', 'category'],
-          },
-        },
-      },
-    });
-
-    const rawText = (interaction.output_text ?? '').trim();
-    const cleaned = rawText
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/```$/i, '')
-      .trim();
-
-    let items: StoredGoodNewsItem[] = [];
-    if (cleaned) {
-      try {
-        const parsed = JSON.parse(cleaned) as unknown;
-        if (Array.isArray(parsed)) {
-          items = parsed
-            .filter(
-              (entry): entry is Record<string, unknown> =>
-                Boolean(entry && typeof entry === 'object')
-            )
-            .map((entry) => ({
-              title: typeof entry.title === 'string' ? entry.title.trim().slice(0, 180) : '',
-              summary: typeof entry.summary === 'string' ? entry.summary.trim().slice(0, 500) : '',
-              category: typeof entry.category === 'string' ? entry.category.trim().slice(0, 48) : '',
-            }))
-            .filter((entry) => entry.title.length > 0 && entry.summary.length > 0)
-            .slice(0, 6);
-        }
-      } catch {
-        items = [];
-      }
-    }
-
-    const sourcesByUrl = new Map<string, StoredGoodNewsSource>();
-    for (const step of interaction.steps ?? []) {
-      if (step.type === 'model_output') {
-        for (const block of step.content ?? []) {
-          if (block.type === 'text') {
-            for (const ann of block.annotations ?? []) {
-              if (
-                ann.type === 'url_citation' &&
-                typeof ann.url === 'string' &&
-                safeHttpUrl(ann.url) &&
-                !sourcesByUrl.has(ann.url)
-              ) {
-                sourcesByUrl.set(ann.url, {
-                  url: ann.url,
-                  title: typeof ann.title === 'string' ? ann.title.slice(0, 120) : undefined,
-                });
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (items.length === 0) {
+    const stories = await loadFeedStories(forceRefresh);
+    if (stories.length === 0) {
       throw Object.assign(
         new Error('Жаңылыктарды алуу мүмкүн болгон жок. Кайра аракет кылып көрүңүз.'),
         { statusCode: 502 }
       );
     }
 
+    let fullyTranslated = true;
+    const items = await Promise.all(
+      stories.map(async (story): Promise<StoredGoodNewsItem> => {
+        const [title, summary] = await Promise.all([
+          translateFromEnglish(story.title, langCode),
+          translateFromEnglish(story.summary, langCode),
+        ]);
+        if (TRANSLATION_CODES[langCode] && (!title || !summary)) fullyTranslated = false;
+        const labels =
+          NEWS_CATEGORIES.find((c) => story.tags.some((tag) => c.match.test(tag)))?.label ?? DEFAULT_CATEGORY;
+        // Never mix languages inside one card
+        const translated = title && summary ? { title, summary } : { title: story.title, summary: story.summary };
+        return { url: story.url, ...translated, category: labels[langCode] ?? labels.en };
+      })
+    );
+
     const digest: StoredGoodNewsDigest = {
       dateKey,
       lang: langCode,
       fetchedAt: new Date().toISOString(),
       items,
-      sources: Array.from(sourcesByUrl.values()).slice(0, 8),
+      sources: [{ url: 'https://www.goodnewsnetwork.org/', title: 'Good News Network' }],
     };
+
+    // Leave partial translations uncached so a later request can complete them
+    if (!fullyTranslated) return digest;
 
     const existingIdx = store.goodNews.findIndex(
       (d) => d.dateKey === dateKey && d.lang === langCode
@@ -778,7 +817,7 @@ async function startServer(): Promise<void> {
     const now = new Date();
     if (now.getHours() === 8 && now.getMinutes() === 0) {
       const edition = serverEditionKey(now);
-      if (lastScheduledEdition !== edition && process.env.GEMINI_API_KEY) {
+      if (lastScheduledEdition !== edition) {
         lastScheduledEdition = edition;
         const alreadyCached = store.goodNews.some(
           (d) => d.dateKey === edition && d.lang === 'ky'
@@ -797,7 +836,6 @@ async function startServer(): Promise<void> {
   app.get('/api/good-news', async (req: Request, res: Response) => {
     const langRaw = typeof req.query.lang === 'string' ? req.query.lang.trim() : 'ky';
     const langCode = /^[a-z0-9_-]{2,40}$/i.test(langRaw) ? langRaw : 'ky';
-    const langName = typeof req.query.langName === 'string' ? req.query.langName.trim().slice(0, 60) : '';
     const editionRaw = typeof req.query.edition === 'string' ? req.query.edition.trim() : '';
     const dateKey = /^\d{4}-\d{2}-\d{2}$/.test(editionRaw) ? editionRaw : serverEditionKey();
     const forceRefresh = req.query.refresh === '1';
@@ -811,7 +849,7 @@ async function startServer(): Promise<void> {
     }
 
     try {
-      const digest = await fetchGoodNewsDigest(dateKey, langCode, langName);
+      const digest = await fetchGoodNewsDigest(dateKey, langCode);
       res.json({ digest });
     } catch (err) {
       const status =
@@ -823,111 +861,156 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Google Maps Platform Weather API proxy (current conditions + 5-day forecast)
-  interface CachedWeatherEntry {
-    fetchedAtMs: number;
-    payload: Record<string, unknown>;
-  }
-  const weatherCache = new Map<string, CachedWeatherEntry>();
+  // Weather via Open-Meteo (no API key). City list derived from GeoNames (CC BY 4.0).
+  type CityRow = [id: number, name: string, lat: number, lng: number];
+  const COUNTRY_CITIES = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'src/data/countryCities.json'), 'utf8')
+  ) as Record<string, CityRow[]>;
+
   const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000;
+  const weatherCache = new Map<string, { fetchedAtMs: number; payload: unknown }>();
+
+  async function cachedWeather(key: string, forceRefresh: boolean, load: () => Promise<unknown>): Promise<unknown> {
+    const cached = weatherCache.get(key);
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAtMs < WEATHER_CACHE_TTL_MS) {
+      return cached.payload;
+    }
+    const payload = await load();
+    weatherCache.delete(key);
+    weatherCache.set(key, { fetchedAtMs: Date.now(), payload });
+    if (weatherCache.size > 200) {
+      const oldestKey = weatherCache.keys().next().value;
+      if (oldestKey) weatherCache.delete(oldestKey);
+    }
+    return payload;
+  }
+
+  async function openMeteo<T>(params: Record<string, string>): Promise<T> {
+    const url = new URL('https://api.open-meteo.com/v1/forecast');
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) {
+      throw new Error(`Аба ырайы кызматы ката кайтарды (${response.status}).`);
+    }
+    return (await response.json()) as T;
+  }
+
+  // Kyrgyz spellings missing from the geocoder
+  const cityNameCache = new Map<string, string>([
+    ['ky|1528249', 'Жалал-Абад'],
+    ['ky|1527513', 'Өзгөн'],
+  ]);
+
+  async function localizedCityName(id: number, fallback: string, lang: string): Promise<string> {
+    if (lang === 'en') return fallback;
+    const cacheKey = `${lang}|${id}`;
+    const cached = cityNameCache.get(cacheKey);
+    if (cached) return cached;
+    try {
+      const response = await fetch(`https://geocoding-api.open-meteo.com/v1/get?id=${id}&language=${lang}`, {
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!response.ok) return fallback;
+      let name = ((await response.json()) as { name?: string }).name || fallback;
+      // Many places have no Kyrgyz name on record; the Russian one is closer than the Latin one
+      if (lang === 'ky' && !/\p{Script=Cyrillic}/u.test(name)) name = await localizedCityName(id, name, 'ru');
+      cityNameCache.set(cacheKey, name);
+      return name;
+    } catch {
+      return fallback;
+    }
+  }
+
+  app.get('/api/country-weather', async (req: Request, res: Response) => {
+    const country = typeof req.query.country === 'string' ? req.query.country.toUpperCase() : '';
+    const langRaw = typeof req.query.lang === 'string' ? req.query.lang : '';
+    const lang = ['ky', 'ru', 'zh'].includes(langRaw) ? langRaw : 'en';
+    if (!Object.hasOwn(COUNTRY_CITIES, country)) {
+      res.status(404).json({ error: 'Бул өлкө боюнча маалымат жок.' });
+      return;
+    }
+
+    try {
+      const rows = COUNTRY_CITIES[country];
+      const payload = await cachedWeather(`${country}|${lang}`, false, async () => {
+        type Point = { current: { temperature_2m: number; weather_code: number; is_day: number } };
+        const [result, names] = await Promise.all([
+          openMeteo<Point | Point[]>({
+            latitude: rows.map((r) => r[2]).join(','),
+            longitude: rows.map((r) => r[3]).join(','),
+            current: 'temperature_2m,weather_code,is_day',
+          }),
+          Promise.all(rows.map((r) => localizedCityName(r[0], r[1], lang))),
+        ]);
+        const points = Array.isArray(result) ? result : [result];
+        return {
+          country,
+          countryName: new Intl.DisplayNames([lang], { type: 'region' }).of(country) ?? country,
+          cities: rows.map(([id, , lat, lng], i) => ({
+            id,
+            name: names[i],
+            lat,
+            lng,
+            temperature: points[i].current.temperature_2m,
+            code: points[i].current.weather_code,
+            isDay: points[i].current.is_day === 1,
+          })),
+        };
+      });
+      res.json(payload);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Аба ырайын жүктөөдө ката кетти.';
+      res.status(502).json({ error: message });
+    }
+  });
 
   app.get('/api/weather', async (req: Request, res: Response) => {
-    const lat = Number(req.query.lat);
-    const lng = Number(req.query.lng);
+    const lat = Number(req.query.lat || NaN);
+    const lng = Number(req.query.lng || NaN);
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
       res.status(400).json({ error: 'Туура координаттарды бериңиз.' });
       return;
     }
 
-    const mapsApiKey = process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY;
-    if (!mapsApiKey) {
-      res.status(503).json({
-        error: 'VITE_GOOGLE_MAPS_API_KEY туураланган эмес. Settings > Secrets бөлүмүнөн текшериңиз.',
-      });
-      return;
-    }
-
-    const cacheKey = `${lat.toFixed(2)},${lng.toFixed(2)}`;
-    const forceRefresh = req.query.refresh === '1';
-    const cached = weatherCache.get(cacheKey);
-    if (!forceRefresh && cached && Date.now() - cached.fetchedAtMs < WEATHER_CACHE_TTL_MS) {
-      res.json(cached.payload);
-      return;
-    }
-
-    const headers = {
-      'X-Goog-Maps-Solution-ID': 'gmp_mcp_codeassist_v1_aistudio',
-    };
-
     try {
-      const currentUrl = new URL('https://weather.googleapis.com/v1/currentConditions:lookup');
-      currentUrl.searchParams.set('key', mapsApiKey);
-      currentUrl.searchParams.set('location.latitude', String(lat));
-      currentUrl.searchParams.set('location.longitude', String(lng));
-      currentUrl.searchParams.set('unitsSystem', 'METRIC');
-
-      const dailyUrl = new URL('https://weather.googleapis.com/v1/forecast/days:lookup');
-      dailyUrl.searchParams.set('key', mapsApiKey);
-      dailyUrl.searchParams.set('location.latitude', String(lat));
-      dailyUrl.searchParams.set('location.longitude', String(lng));
-      dailyUrl.searchParams.set('days', '5');
-      dailyUrl.searchParams.set('pageSize', '5');
-
-      const [currentRes, dailyRes] = await Promise.all([
-        fetch(currentUrl.toString(), { method: 'GET', headers }),
-        fetch(dailyUrl.toString(), { method: 'GET', headers }),
-      ]);
-
-      const checkQuota = async (response: globalThis.Response): Promise<boolean> => {
-        if (response.status === 429) return true;
-        if (!response.ok) {
-          try {
-            const text = await response.clone().text();
-            return text.includes('RESOURCE_EXHAUSTED') || text.includes('OVER_QUERY_LIMIT');
-          } catch {
-            return false;
-          }
-        }
-        return false;
-      };
-
-      if (!currentRes.ok) {
-        const quotaExceeded = await checkQuota(currentRes);
-        res.status(quotaExceeded ? 429 : currentRes.status).json({
-          error: quotaExceeded
-            ? 'Google Maps Weather API квотасы бүттү.'
-            : `Аба ырайы кызматы ката кайтарды (${currentRes.status}).`,
-          quotaExceeded,
+      const key = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+      const payload = await cachedWeather(key, req.query.refresh === '1', async () => {
+        const data = await openMeteo<{
+          current: Record<string, number>;
+          daily: {
+            time: string[];
+            weather_code: number[];
+            temperature_2m_max: number[];
+            temperature_2m_min: number[];
+            precipitation_probability_max: (number | null)[];
+          };
+        }>({
+          latitude: lat.toFixed(2),
+          longitude: lng.toFixed(2),
+          current: 'temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day',
+          daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+          forecast_days: '5',
+          timezone: 'auto',
         });
-        return;
-      }
-
-      const currentData = (await currentRes.json()) as Record<string, unknown>;
-      let forecastDays: unknown[] = [];
-      let dailyQuotaExceeded = false;
-
-      if (dailyRes.ok) {
-        const dailyData = (await dailyRes.json()) as { forecastDays?: unknown[] };
-        forecastDays = Array.isArray(dailyData.forecastDays) ? dailyData.forecastDays.slice(0, 5) : [];
-      } else {
-        dailyQuotaExceeded = await checkQuota(dailyRes);
-      }
-
-      const payload: Record<string, unknown> = {
-        lat,
-        lng,
-        fetchedAt: new Date().toISOString(),
-        current: currentData,
-        forecastDays,
-        ...(dailyQuotaExceeded ? { quotaExceeded: true } : {}),
-      };
-
-      weatherCache.set(cacheKey, { fetchedAtMs: Date.now(), payload });
-      if (weatherCache.size > 30) {
-        const oldestKey = weatherCache.keys().next().value;
-        if (oldestKey) weatherCache.delete(oldestKey);
-      }
-
+        return {
+          fetchedAt: new Date().toISOString(),
+          current: {
+            code: data.current.weather_code,
+            isDay: data.current.is_day === 1,
+            temperature: data.current.temperature_2m,
+            feelsLike: data.current.apparent_temperature,
+            humidity: data.current.relative_humidity_2m,
+            windSpeed: data.current.wind_speed_10m,
+          },
+          days: data.daily.time.map((date, i) => ({
+            date,
+            code: data.daily.weather_code[i],
+            max: data.daily.temperature_2m_max[i],
+            min: data.daily.temperature_2m_min[i],
+            rainChance: data.daily.precipitation_probability_max[i],
+          })),
+        };
+      });
       res.json(payload);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Аба ырайын жүктөөдө ката кетти.';

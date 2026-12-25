@@ -206,7 +206,18 @@ export const GoodNewsSection: React.FC<GoodNewsSectionProps> = ({
                       <span>{item.category}</span>
                     </div>
                     <h3 className="mt-3 font-editorial text-xl font-medium leading-snug text-[#122019] dark:text-[#ECF2EC]">
-                      {item.title}
+                      {item.url && safeHref(item.url) ? (
+                        <a
+                          href={safeHref(item.url) ?? undefined}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline-offset-4 hover:underline"
+                        >
+                          {item.title}
+                        </a>
+                      ) : (
+                        item.title
+                      )}
                     </h3>
                     <p className="mt-2.5 text-sm leading-relaxed text-[#46594E] dark:text-[#94AA9D]">
                       {item.summary}
