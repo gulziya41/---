@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Header } from './components/Header';
 import { BreathingStudio } from './components/BreathingStudio';
 import { AudioPlayerSection } from './components/AudioPlayerSection';
@@ -47,6 +47,28 @@ function todayIsoKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+// Guest data: kept in this browser only, never mixed with an account's data
+function readStoredList<T>(key: string): T[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) ?? '[]') as unknown;
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function readStoredTasks(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_TASKS_KEY) ?? '{}') as {
+      dateKey?: string;
+      completedIds?: string[];
+    };
+    return parsed.dateKey === todayIsoKey() && Array.isArray(parsed.completedIds) ? parsed.completedIds : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [customPacks, setCustomPacks] = useState<CustomLanguagePack[]>(() => {
     try {
@@ -68,7 +90,7 @@ export default function App() {
     return localStorage.getItem(STORAGE_THEME_KEY) === 'dark';
   });
 
-  // Auth token held strictly in React memory
+  // Auth token held strictly in React memory; an HttpOnly cookie restores it after a reload
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -93,49 +115,18 @@ export default function App() {
   const [trackLoop, setTrackLoop] = useState<boolean>(false);
 
   // Daily Tasks state
-  const [completedTaskIds, setCompletedTaskIds] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_TASKS_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as { dateKey?: string; completedIds?: string[] };
-      if (parsed.dateKey === todayIsoKey() && Array.isArray(parsed.completedIds)) {
-        return parsed.completedIds;
-      }
-      return [];
-    } catch {
-      return [];
-    }
-  });
+  const [completedTaskIds, setCompletedTaskIds] = useState<string[]>(readStoredTasks);
 
   // Journal Entries state
-  const [entries, setEntries] = useState<SessionRecord[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_ENTRIES_KEY);
-      return raw ? (JSON.parse(raw) as SessionRecord[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [entries, setEntries] = useState<SessionRecord[]>(() => readStoredList(STORAGE_ENTRIES_KEY));
 
   // Daily 8-Question Check-In state
-  const [checkIns, setCheckIns] = useState<DailyCheckInRecord[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_CHECKINS_KEY);
-      return raw ? (JSON.parse(raw) as DailyCheckInRecord[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [checkIns, setCheckIns] = useState<DailyCheckInRecord[]>(() => readStoredList(STORAGE_CHECKINS_KEY));
 
   // Daily Morning & Bedtime Gratitude state
-  const [gratitudeEntries, setGratitudeEntries] = useState<DailyGratitudeRecord[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_GRATITUDE_KEY);
-      return raw ? (JSON.parse(raw) as DailyGratitudeRecord[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [gratitudeEntries, setGratitudeEntries] = useState<DailyGratitudeRecord[]>(() =>
+    readStoredList(STORAGE_GRATITUDE_KEY)
+  );
 
   const [activePractice, setActivePractice] = useState<GuidedPractice | null>(null);
   const [pendingSession, setPendingSession] = useState<{
@@ -402,8 +393,12 @@ export default function App() {
     [authToken]
   );
 
+  // Set once the visitor signs in by hand, so a slow restore cannot replace that login
+  const signedInHere = useRef(false);
+
   const handleAuthSuccess = useCallback(
     async (token: string, authedUser: UserProfile) => {
+      signedInHere.current = true;
       setAuthToken(token);
       setUser(authedUser);
       setAuthModalOpen(false);
@@ -453,9 +448,31 @@ export default function App() {
     [pendingPlanAfterAuth, handleUpgradePlan]
   );
 
+  useEffect(() => {
+    const restoreSession = async () => {
+      try {
+        const res = await fetch('/api/auth/session');
+        const data = (await res.json()) as { token?: string; user?: UserProfile | null };
+        if (res.ok && data.token && data.user && !signedInHere.current) {
+          await handleAuthSuccess(data.token, data.user);
+        }
+      } catch {
+        // Offline: stay signed out
+      }
+    };
+    void restoreSession();
+    // Only once, when the page opens
+  }, []);
+
   const handleLogout = useCallback(() => {
+    void fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setAuthToken(null);
     setUser(null);
+    // Back to this browser's guest data; the account's private entries must not stay behind
+    setCompletedTaskIds(readStoredTasks());
+    setEntries(readStoredList(STORAGE_ENTRIES_KEY));
+    setCheckIns(readStoredList(STORAGE_CHECKINS_KEY));
+    setGratitudeEntries(readStoredList(STORAGE_GRATITUDE_KEY));
     setAuthModalOpen(false);
     setPendingPlanAfterAuth(null);
     if (activeTrack.isPremium && trackPlaying) {

@@ -86,6 +86,7 @@ interface AuthedRequest extends Request {
 }
 
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_MS = 7 * 24 * 60 * 60 * 1000;
 const VALID_MOODS = new Set(['serene', 'grounded', 'tired', 'anxious', 'grateful']);
 const VALID_TASK_IDS = new Set(['task-breath', 'task-audio', 'task-nature', 'task-journal']);
 const VALID_THREE_LEVELS = new Set(['none', 'mild', 'yes']);
@@ -105,7 +106,7 @@ function verifyPassword(password: string, salt: string, expectedHash: string): b
 function signToken(userId: string): string {
   const payload: TokenPayload = {
     sub: userId,
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    exp: Date.now() + SESSION_MS,
   };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const sig = crypto
@@ -113,6 +114,22 @@ function signToken(userId: string): string {
     .update(encoded)
     .digest('base64url');
   return `${encoded}.${sig}`;
+}
+
+// Lets the page restore the login after a reload. Scripts cannot read it, and only the
+// session endpoints receive it; every other request still needs the Bearer token.
+const SESSION_COOKIE = 'dem_session';
+const SESSION_COOKIE_OPTIONS = {
+  httpOnly: true,
+  sameSite: 'strict',
+  secure: Boolean(process.env.VERCEL),
+  path: '/api/auth',
+} as const;
+
+function startSession(res: Response, userId: string): string {
+  const token = signToken(userId);
+  res.cookie(SESSION_COOKIE, token, { ...SESSION_COOKIE_OPTIONS, maxAge: SESSION_MS });
+  return token;
 }
 
 function verifyToken(token: string): TokenPayload | null {
@@ -232,7 +249,7 @@ export function createApp(): express.Express {
       return;
     }
 
-    const token = signToken(newUser.id);
+    const token = startSession(res, newUser.id);
     res.status(201).json({
       token,
       user: publicUser(newUser),
@@ -250,12 +267,36 @@ export function createApp(): express.Express {
       return;
     }
 
-    const token = signToken(user.id);
+    const token = startSession(res, user.id);
     res.json({
       token,
       user: publicUser(user),
     });
   }));
+
+  // Auth: Restore the login after a page reload
+  app.get('/api/auth/session', handle(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const token = req.headers.cookie?.match(/(?:^|;\s*)dem_session=([^;]+)/)?.[1];
+    if (!token) {
+      res.json({ user: null });
+      return;
+    }
+    const payload = verifyToken(token);
+    const user = payload && (await findUserById(payload.sub));
+    if (!user) {
+      res.clearCookie(SESSION_COOKIE, SESSION_COOKIE_OPTIONS);
+      res.json({ user: null });
+      return;
+    }
+    res.json({ token, user: publicUser(user) });
+  }));
+
+  // Auth: Logout
+  app.post('/api/auth/logout', (_req: Request, res: Response) => {
+    res.clearCookie(SESSION_COOKIE, SESSION_COOKIE_OPTIONS);
+    res.json({ ok: true });
+  });
 
   // Auth: Current profile
   app.get('/api/auth/me', authed(async (req, res) => {
