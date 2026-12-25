@@ -1,24 +1,26 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import {
+  DATABASE_READY,
+  completedTasks,
+  createUser,
+  deleteEntry,
+  findDigest,
+  findUserByEmail,
+  findUserById,
+  listEntries,
+  saveDigest,
+  saveEntry,
+  setUserPlan,
+  toggleTask,
+} from './db.ts';
+import type { StoredUser } from './db.ts';
 import countryCities from './src/data/countryCities.json' with { type: 'json' };
 
 dotenv.config();
-
-interface StoredUser {
-  id: string;
-  name: string;
-  email: string;
-  passwordSalt: string;
-  passwordHash: string;
-  plan: 'free' | 'monthly' | 'annual';
-  planUpdatedAt: string | null;
-  createdAt: string;
-}
 
 interface StoredJournalEntry {
   id: string;
@@ -28,12 +30,6 @@ interface StoredJournalEntry {
   practiceTitle: string;
   mood: 'serene' | 'grounded' | 'tired' | 'anxious' | 'grateful';
   note: string;
-}
-
-interface StoredDailyTasks {
-  userId: string;
-  dateKey: string;
-  completedIds: string[];
 }
 
 interface StoredDailyCheckIn {
@@ -80,15 +76,6 @@ interface StoredGoodNewsDigest {
   sources: StoredGoodNewsSource[];
 }
 
-interface StoreShape {
-  users: StoredUser[];
-  journals: StoredJournalEntry[];
-  dailyTasks: StoredDailyTasks[];
-  checkIns: StoredDailyCheckIn[];
-  gratitude: StoredGratitudeEntry[];
-  goodNews: StoredGoodNewsDigest[];
-}
-
 interface TokenPayload {
   sub: string;
   exp: number;
@@ -98,48 +85,11 @@ interface AuthedRequest extends Request {
   userId?: string;
 }
 
-// Vercel functions have no persistent disk: accounts saved there would silently vanish
-const ACCOUNTS_ENABLED = !process.env.VERCEL;
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const DATA_FILE = path.resolve(DATA_DIR, 'meditation_store.json');
 const VALID_MOODS = new Set(['serene', 'grounded', 'tired', 'anxious', 'grateful']);
 const VALID_TASK_IDS = new Set(['task-breath', 'task-audio', 'task-nature', 'task-journal']);
 const VALID_THREE_LEVELS = new Set(['none', 'mild', 'yes']);
 const VALID_BREATH_STATES = new Set(['tight', 'steady', 'deep']);
-
-function loadStore(): StoreShape {
-  try {
-    if (!fs.existsSync(DATA_FILE)) {
-      return { users: [], journals: [], dailyTasks: [], checkIns: [], gratitude: [], goodNews: [] };
-    }
-    const raw = fs.readFileSync(DATA_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoreShape>;
-    return {
-      users: Array.isArray(parsed.users) ? parsed.users : [],
-      journals: Array.isArray(parsed.journals) ? parsed.journals : [],
-      dailyTasks: Array.isArray(parsed.dailyTasks) ? parsed.dailyTasks : [],
-      checkIns: Array.isArray(parsed.checkIns) ? parsed.checkIns : [],
-      gratitude: Array.isArray(parsed.gratitude) ? parsed.gratitude : [],
-      goodNews: Array.isArray(parsed.goodNews) ? parsed.goodNews : [],
-    };
-  } catch {
-    return { users: [], journals: [], dailyTasks: [], checkIns: [], gratitude: [], goodNews: [] };
-  }
-}
-
-function saveStore(store: StoreShape): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(DATA_FILE, JSON.stringify(store, null, 2), 'utf8');
-  } catch {
-    // Graceful fallback if filesystem is read-only
-  }
-}
-
-const store: StoreShape = loadStore();
 
 function hashPassword(password: string, salt: string): string {
   return crypto.scryptSync(password, salt, 64).toString('hex');
@@ -206,32 +156,39 @@ function todayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization || '';
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match) {
-    res.status(401).json({ error: 'Авторизация талап кылынат' });
-    return;
-  }
-  const payload = verifyToken(match[1]);
-  if (!payload) {
-    res.status(401).json({ error: 'Сессия жараксыз же мөөнөтү бүттү' });
-    return;
-  }
-  const exists = store.users.some((u) => u.id === payload.sub);
-  if (!exists) {
-    res.status(401).json({ error: 'Колдонуучу табылган жок' });
-    return;
-  }
-  req.userId = payload.sub;
-  next();
-}
+type Handler = (req: AuthedRequest, res: Response) => Promise<void>;
+
+const handle =
+  (handler: Handler) =>
+  (req: Request, res: Response, next: NextFunction): void => {
+    handler(req, res).catch(next);
+  };
+
+const authed = (handler: Handler) =>
+  handle(async (req, res) => {
+    const match = (req.headers.authorization || '').match(/^Bearer\s+(.+)$/i);
+    if (!match) {
+      res.status(401).json({ error: 'Авторизация талап кылынат' });
+      return;
+    }
+    const payload = verifyToken(match[1]);
+    if (!payload) {
+      res.status(401).json({ error: 'Сессия жараксыз же мөөнөтү бүттү' });
+      return;
+    }
+    if (!(await findUserById(payload.sub))) {
+      res.status(401).json({ error: 'Колдонуучу табылган жок' });
+      return;
+    }
+    req.userId = payload.sub;
+    await handler(req, res);
+  });
 
 export function createApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
-  if (!ACCOUNTS_ENABLED) {
+  if (!DATABASE_READY) {
     app.use(['/api/auth/register', '/api/auth/login'], (_req: Request, res: Response) => {
       res.status(503).json({
         error: 'Катталуу азырынча жеткиликсиз. Жазууларыңыз ушул браузерде сакталат.',
@@ -240,7 +197,7 @@ export function createApp(): express.Express {
   }
 
   // Auth: Register
-  app.post('/api/auth/register', (req: Request, res: Response) => {
+  app.post('/api/auth/register', handle(async (req, res) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -258,11 +215,6 @@ export function createApp(): express.Express {
       return;
     }
 
-    if (store.users.some((u) => u.email === emailRaw)) {
-      res.status(409).json({ error: 'Бул электрондук почта мурда катталган' });
-      return;
-    }
-
     const salt = crypto.randomBytes(16).toString('hex');
     const newUser: StoredUser = {
       id: crypto.randomUUID(),
@@ -275,22 +227,24 @@ export function createApp(): express.Express {
       createdAt: new Date().toISOString(),
     };
 
-    store.users.push(newUser);
-    saveStore(store);
+    if (!(await createUser(newUser))) {
+      res.status(409).json({ error: 'Бул электрондук почта мурда катталган' });
+      return;
+    }
 
     const token = signToken(newUser.id);
     res.status(201).json({
       token,
       user: publicUser(newUser),
     });
-  });
+  }));
 
   // Auth: Login
-  app.post('/api/auth/login', (req: Request, res: Response) => {
+  app.post('/api/auth/login', handle(async (req, res) => {
     const emailRaw = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-    const user = store.users.find((u) => u.email === emailRaw);
+    const user = await findUserByEmail(emailRaw);
     if (!user || !verifyPassword(password, user.passwordSalt, user.passwordHash)) {
       res.status(401).json({ error: 'Почта же сырсөз туура эмес' });
       return;
@@ -301,49 +255,42 @@ export function createApp(): express.Express {
       token,
       user: publicUser(user),
     });
-  });
+  }));
 
   // Auth: Current profile
-  app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = store.users.find((u) => u.id === req.userId);
+  app.get('/api/auth/me', authed(async (req, res) => {
+    const user = await findUserById(req.userId!);
     if (!user) {
       res.status(404).json({ error: 'Колдонуучу табылган жок' });
       return;
     }
     res.json({ user: publicUser(user) });
-  });
+  }));
 
   // Subscription: Upgrade or switch plan
-  app.post('/api/subscription/upgrade', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/subscription/upgrade', authed(async (req, res) => {
     const plan = req.body?.plan;
     if (plan !== 'monthly' && plan !== 'annual' && plan !== 'free') {
       res.status(400).json({ error: 'Туура тарифти тандаңыз' });
       return;
     }
-    const user = store.users.find((u) => u.id === req.userId);
+    const user = await setUserPlan(req.userId!, plan);
     if (!user) {
       res.status(404).json({ error: 'Колдонуучу табылган жок' });
       return;
     }
-    user.plan = plan;
-    user.planUpdatedAt = new Date().toISOString();
-    saveStore(store);
     res.json({ user: publicUser(user) });
-  });
+  }));
 
   // Daily Tasks: Get today's completed task IDs
-  app.get('/api/tasks', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.get('/api/tasks', authed(async (req, res) => {
     const dateKey = todayKey();
-    const rec = store.dailyTasks.find(
-      (t) => t.userId === req.userId && t.dateKey === dateKey
-    );
-    res.json({ dateKey, completedIds: rec?.completedIds ?? [] });
-  });
+    res.json({ dateKey, completedIds: await completedTasks(req.userId!, dateKey) });
+  }));
 
   // Daily Tasks: Toggle a task
-  app.post('/api/tasks/toggle', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/tasks/toggle', authed(async (req, res) => {
     const taskId = typeof req.body?.taskId === 'string' ? req.body.taskId : '';
-    const forceComplete = typeof req.body?.forceComplete === 'boolean' ? req.body.forceComplete : undefined;
 
     if (!VALID_TASK_IDS.has(taskId)) {
       res.status(400).json({ error: 'Тапшырма табылган жок' });
@@ -351,38 +298,17 @@ export function createApp(): express.Express {
     }
 
     const dateKey = todayKey();
-    let rec = store.dailyTasks.find(
-      (t) => t.userId === req.userId && t.dateKey === dateKey
-    );
-    if (!rec) {
-      rec = { userId: req.userId!, dateKey, completedIds: [] };
-      store.dailyTasks.push(rec);
-    }
-
-    const exists = rec.completedIds.includes(taskId);
-    if (forceComplete === true) {
-      if (!exists) rec.completedIds.push(taskId);
-    } else if (exists) {
-      rec.completedIds = rec.completedIds.filter((id) => id !== taskId);
-    } else {
-      rec.completedIds.push(taskId);
-    }
-
-    saveStore(store);
-    res.json({ dateKey, completedIds: rec.completedIds });
-  });
+    res.json({ dateKey, completedIds: await toggleTask(req.userId!, dateKey, taskId, req.body?.forceComplete === true) });
+  }));
 
   // Journal: List user entries
-  app.get('/api/journal', requireAuth, (req: AuthedRequest, res: Response) => {
-    const items = store.journals
-      .filter((j) => j.userId === req.userId)
-      .sort((a, b) => (a.dateIso < b.dateIso ? 1 : -1))
-      .slice(0, 60);
+  app.get('/api/journal', authed(async (req, res) => {
+    const items = await listEntries(req.userId!, 'journal', 60);
     res.json({ entries: items });
-  });
+  }));
 
   // Journal: Create entry
-  app.post('/api/journal', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/journal', authed(async (req, res) => {
     const durationRaw = Number(req.body?.durationMinutes);
     const durationMinutes = Number.isFinite(durationRaw)
       ? Math.max(1, Math.min(180, Math.round(durationRaw)))
@@ -408,37 +334,27 @@ export function createApp(): express.Express {
       note,
     };
 
-    store.journals.unshift(entry);
-    saveStore(store);
-    res.status(201).json({ entry });
-  });
+    res.status(201).json({ entry: await saveEntry('journal', entry.id, entry.dateIso, entry) });
+  }));
 
   // Journal: Delete owned entry
-  app.delete('/api/journal/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.delete('/api/journal/:id', authed(async (req, res) => {
     const targetId = req.params.id;
-    const idx = store.journals.findIndex(
-      (j) => j.id === targetId && j.userId === req.userId
-    );
-    if (idx === -1) {
+    if (!(await deleteEntry(req.userId!, 'journal', targetId))) {
       res.status(404).json({ error: 'Жазуу табылган жок' });
       return;
     }
-    store.journals.splice(idx, 1);
-    saveStore(store);
     res.json({ ok: true });
-  });
+  }));
 
   // Daily Self-Check-In: List user's check-ins
-  app.get('/api/checkin', requireAuth, (req: AuthedRequest, res: Response) => {
-    const items = store.checkIns
-      .filter((c) => c.userId === req.userId)
-      .sort((a, b) => (a.dateKey < b.dateKey ? 1 : -1))
-      .slice(0, 30);
+  app.get('/api/checkin', authed(async (req, res) => {
+    const items = await listEntries(req.userId!, 'checkin', 30);
     res.json({ checkIns: items });
-  });
+  }));
 
   // Daily Self-Check-In: Save or update today's 7-question check-in
-  app.post('/api/checkin', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/checkin', authed(async (req, res) => {
     const sleepRaw = Number(req.body?.sleepHours);
     const sleepHours = Number.isFinite(sleepRaw)
       ? Math.max(0, Math.min(24, Math.round(sleepRaw * 2) / 2))
@@ -470,12 +386,8 @@ export function createApp(): express.Express {
       : 'steady';
 
     const dateKey = todayKey();
-    const existingIdx = store.checkIns.findIndex(
-      (c) => c.userId === req.userId && c.dateKey === dateKey
-    );
-
     const record: StoredDailyCheckIn = {
-      id: existingIdx >= 0 ? store.checkIns[existingIdx].id : crypto.randomUUID(),
+      id: crypto.randomUUID(),
       userId: req.userId!,
       dateKey,
       updatedAt: new Date().toISOString(),
@@ -489,27 +401,17 @@ export function createApp(): express.Express {
       breathingState,
     };
 
-    if (existingIdx >= 0) {
-      store.checkIns[existingIdx] = record;
-    } else {
-      store.checkIns.unshift(record);
-    }
-
-    saveStore(store);
-    res.status(201).json({ checkIn: record });
-  });
+    res.status(201).json({ checkIn: await saveEntry('checkin', dateKey, dateKey, record) });
+  }));
 
   // Daily Gratitude (Morning & Bedtime): List entries
-  app.get('/api/gratitude', requireAuth, (req: AuthedRequest, res: Response) => {
-    const items = store.gratitude
-      .filter((g) => g.userId === req.userId)
-      .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
-      .slice(0, 60);
+  app.get('/api/gratitude', authed(async (req, res) => {
+    const items = await listEntries(req.userId!, 'gratitude', 60);
     res.json({ gratitude: items });
-  });
+  }));
 
   // Daily Gratitude: Save or update today's morning/evening gratitude
-  app.post('/api/gratitude', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/gratitude', authed(async (req, res) => {
     const period = req.body?.period === 'evening' ? 'evening' : req.body?.period === 'morning' ? 'morning' : null;
     if (!period) {
       res.status(400).json({ error: 'Туура убакытты тандаңыз (morning же evening)' });
@@ -523,12 +425,8 @@ export function createApp(): express.Express {
     }
 
     const dateKey = todayKey();
-    const existingIdx = store.gratitude.findIndex(
-      (g) => g.userId === req.userId && g.dateKey === dateKey && g.period === period
-    );
-
     const entry: StoredGratitudeEntry = {
-      id: existingIdx >= 0 ? store.gratitude[existingIdx].id : crypto.randomUUID(),
+      id: crypto.randomUUID(),
       userId: req.userId!,
       dateKey,
       period,
@@ -536,30 +434,20 @@ export function createApp(): express.Express {
       updatedAt: new Date().toISOString(),
     };
 
-    if (existingIdx >= 0) {
-      store.gratitude[existingIdx] = entry;
-    } else {
-      store.gratitude.unshift(entry);
-    }
-
-    saveStore(store);
-    res.status(201).json({ entry });
-  });
+    res.status(201).json({
+      entry: await saveEntry('gratitude', `${dateKey}:${period}`, entry.updatedAt, entry),
+    });
+  }));
 
   // Daily Gratitude: Delete owned entry
-  app.delete('/api/gratitude/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.delete('/api/gratitude/:id', authed(async (req, res) => {
     const targetId = req.params.id;
-    const idx = store.gratitude.findIndex(
-      (g) => g.id === targetId && g.userId === req.userId
-    );
-    if (idx === -1) {
+    if (!(await deleteEntry(req.userId!, 'gratitude', targetId))) {
       res.status(404).json({ error: 'Жазуу табылган жок' });
       return;
     }
-    store.gratitude.splice(idx, 1);
-    saveStore(store);
     res.json({ ok: true });
-  });
+  }));
 
   // Dynamic UI & Meditation Content Translation via Gemini API
   app.post('/api/translate', async (req: Request, res: Response) => {
@@ -766,6 +654,17 @@ export function createApp(): express.Express {
     return `${yyyy}-${mm}-${dd}`;
   }
 
+  // Only real editions are stored, so made-up query values cannot fill the database
+  function isStorableDigest(dateKey: string, langCode: string): boolean {
+    const ageMs = Math.abs(Date.now() - Date.parse(dateKey));
+    return DATABASE_READY && (langCode === 'en' || langCode in TRANSLATION_CODES) && ageMs < 3 * 24 * 60 * 60 * 1000;
+  }
+
+  async function storedDigest(dateKey: string, langCode: string): Promise<StoredGoodNewsDigest | null> {
+    if (!isStorableDigest(dateKey, langCode)) return null;
+    return findDigest<StoredGoodNewsDigest>(dateKey, langCode).catch(() => null);
+  }
+
   async function fetchGoodNewsDigest(
     dateKey: string,
     langCode: string,
@@ -806,32 +705,20 @@ export function createApp(): express.Express {
     // Leave partial translations uncached so a later request can complete them
     if (!fullyTranslated) return digest;
 
-    const existingIdx = store.goodNews.findIndex(
-      (d) => d.dateKey === dateKey && d.lang === langCode
-    );
-    if (existingIdx >= 0) {
-      store.goodNews[existingIdx] = digest;
-    } else {
-      store.goodNews.unshift(digest);
-      // Keep the most recent 24 cached digests
-      if (store.goodNews.length > 24) {
-        store.goodNews = store.goodNews.slice(0, 24);
-      }
+    if (isStorableDigest(dateKey, langCode)) {
+      await saveDigest(dateKey, langCode, digest).catch((err) => console.error('Could not store the news digest', err));
     }
-    saveStore(store);
     return digest;
   }
 
   let lastScheduledEdition = '';
-  const runMorningNewsSchedule = () => {
+  const runMorningNewsSchedule = async () => {
     const now = new Date();
     if (now.getHours() === 8 && now.getMinutes() === 0) {
       const edition = serverEditionKey(now);
       if (lastScheduledEdition !== edition) {
         lastScheduledEdition = edition;
-        const alreadyCached = store.goodNews.some(
-          (d) => d.dateKey === edition && d.lang === 'ky'
-        );
+        const alreadyCached = await storedDigest(edition, 'ky');
         if (!alreadyCached) {
           void fetchGoodNewsDigest(edition, 'ky').catch(() => {
             // Leave uncached so next request can retry
@@ -840,7 +727,7 @@ export function createApp(): express.Express {
       }
     }
   };
-  const morningTimer = setInterval(runMorningNewsSchedule, 60_000);
+  const morningTimer = setInterval(() => void runMorningNewsSchedule(), 60_000);
   morningTimer.unref();
 
   app.get('/api/good-news', async (req: Request, res: Response) => {
@@ -851,7 +738,7 @@ export function createApp(): express.Express {
     const forceRefresh = req.query.refresh === '1';
 
     if (!forceRefresh) {
-      const cached = store.goodNews.find((d) => d.dateKey === dateKey && d.lang === langCode);
+      const cached = await storedDigest(dateKey, langCode);
       if (cached) {
         res.json({ digest: cached });
         return;
@@ -1026,6 +913,20 @@ export function createApp(): express.Express {
       const message = err instanceof Error ? err.message : 'Аба ырайын жүктөөдө ката кетти.';
       res.status(502).json({ error: message });
     }
+  });
+
+  app.use('/api', (err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status = err && typeof err === 'object' && 'status' in err ? Number(err.status) : 500;
+    if (status >= 400 && status < 500) {
+      res.status(status).json({ error: 'Сурам туура эмес.' });
+      return;
+    }
+    console.error(err);
+    res.status(500).json({ error: 'Серверде ката кетти. Бир аздан кийин кайра аракет кылыңыз.' });
   });
 
   return app;

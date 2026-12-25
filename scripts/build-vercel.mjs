@@ -23,6 +23,8 @@ await bundle({
   platform: 'node',
   target: 'node22',
   format: 'esm',
+  // Local development database only; Vercel uses POSTGRES_URL
+  external: ['@electric-sql/pglite'],
   // Bundled CommonJS dependencies (Express) still call require() for Node built-ins
   banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
 });
@@ -32,6 +34,7 @@ writeJson(`${fn}/.vc-config.json`, {
   launcherType: 'Nodejs',
   shouldAddHelpers: false,
   maxDuration: 30,
+  regions: ['fra1'], // Frankfurt, next to the database
 });
 writeJson(`${out}/config.json`, {
   version: 3,
