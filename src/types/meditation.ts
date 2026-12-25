@@ -156,6 +156,7 @@ export interface UICopyShape {
   proPlanDesc: string;
   proFeatures: string[];
   upgradeCta: string;
+  premiumSoon: string;
   proActiveLabel: string;
   switchFreeCta: string;
   journalTitle: string;

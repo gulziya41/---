@@ -315,6 +315,11 @@ export function createApp(): express.Express {
       res.status(400).json({ error: 'Туура тарифти тандаңыз' });
       return;
     }
+    // No payment provider yet: paid plans must not be handed out for free
+    if (plan !== 'free') {
+      res.status(403).json({ error: 'Премиум жакында ачылат.' });
+      return;
+    }
     const user = await setUserPlan(req.userId!, plan);
     if (!user) {
       res.status(404).json({ error: 'Колдонуучу табылган жок' });

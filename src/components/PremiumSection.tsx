@@ -154,15 +154,11 @@ export const PremiumSection: React.FC<PremiumSectionProps> = ({
             <div className="mt-8">
               <button
                 type="button"
-                disabled={(isPro && currentPlan === billing) || isUpgrading}
-                onClick={() => onSelectPlan(billing)}
-                className={`min-h-[44px] w-full rounded-xl px-5 py-2.5 text-sm font-medium transition-colors ${
-                  isPro && currentPlan === billing
-                    ? 'bg-[#19543E]/15 dark:bg-[#6DB894]/20 text-[#19543E] dark:text-[#6DB894] cursor-default'
-                    : 'bg-[#19543E] dark:bg-[#6DB894] text-white dark:text-[#0B1310] hover:bg-[#134030] dark:hover:bg-[#80C7A5] cursor-pointer'
-                }`}
+                disabled
+                className="min-h-[44px] w-full rounded-xl bg-[#19543E]/15 dark:bg-[#6DB894]/20 px-5 py-2.5 text-sm font-medium text-[#19543E] dark:text-[#6DB894] cursor-default"
               >
-                {isPro && currentPlan === billing ? copy.proActiveLabel : copy.upgradeCta}
+                {/* Paid plans open once a payment provider is connected */}
+                {isPro ? copy.proActiveLabel : copy.premiumSoon || 'Coming soon'}
               </button>
             </div>
           </div>
